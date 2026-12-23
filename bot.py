@@ -60,6 +60,7 @@ MENU_CHANNEL_ENDSWITH = CONFIG.get("menu_channel_endswith", "grab-your-roles")
 LIVE_CHANNEL_ENDSWITH = CONFIG.get("live_channel_endswith", "going-live-now")
 MODLOG_CHANNEL_ENDSWITH = CONFIG.get("modlog_channel_endswith", "mod-log")
 RULES_CHANNEL_ENDSWITH = CONFIG.get("rules_channel_endswith", "rules")
+COMMANDS_CHANNEL_ENDSWITH = CONFIG.get("commands_channel_endswith", "bot-commands")
 TIKTOK_POLL_SECONDS = int(CONFIG.get("tiktok_poll_seconds", 180))
 
 # ---------------------------------------------------------- reaction roles --
@@ -160,6 +161,7 @@ async def on_ready():
         print(f"[bot] in server: {guild.name} ({guild.id})")
         if guild.name == GUILD_NAME:
             await ensure_menu(guild)
+            await load_handles_from_discord(guild)
     if not tiktok_watch_loop.is_running():
         tiktok_watch_loop.start()
 
@@ -203,6 +205,80 @@ async def on_raw_reaction_remove(payload):
             print(f"[roles] -{role_name} -> {member}")
         except Exception as e:
             print(f"[roles] FAILED -{role_name} -> {member}: {e}")
+
+
+
+# ------------------------------------------- persistent handle storage ----
+# The watched-handle list lives in a bot message in the private
+# #bot-commands channel (the "fridge note"), so it survives restarts on
+# hosts with ephemeral disks (Render free). The local JSON file is only a
+# cache/fallback.
+
+HANDLES_MARKER = "JARVIS_TIKTOK_HANDLES_DO_NOT_DELETE"
+_handles_msg_id = None
+
+
+def _handles_note_text():
+    return ("📌 **TikTok watch list** (JARVIS reads this on startup — "
+            "don't delete this message)\n"
+            f"`{HANDLES_MARKER}`\n```json\n{json.dumps(handles)}\n```")
+
+
+async def _find_handles_message(guild):
+    global _handles_msg_id
+    channel = find_channel(guild, COMMANDS_CHANNEL_ENDSWITH)
+    if channel is None:
+        return None, None
+    if _handles_msg_id:
+        try:
+            return channel, await channel.fetch_message(_handles_msg_id)
+        except Exception:
+            _handles_msg_id = None
+    async for msg in channel.history(limit=50):
+        if msg.author == bot.user and HANDLES_MARKER in msg.content:
+            _handles_msg_id = msg.id
+            return channel, msg
+    return channel, None
+
+
+async def load_handles_from_discord(guild):
+    """Merge the fridge-note list into memory on startup."""
+    try:
+        channel, msg = await _find_handles_message(guild)
+        if msg is None:
+            if handles:
+                await save_handles_to_discord(guild)
+            return
+        m = re.search(r"```json\s*(\{.*?\})\s*```", msg.content, re.S)
+        if m:
+            stored = json.loads(m.group(1))
+            if isinstance(stored, dict):
+                handles.update({str(k): str(v) for k, v in stored.items()})
+                save_json(HANDLES_PATH, handles)
+                print(f"[tiktok] loaded {len(handles)} handle(s) from Discord note")
+    except Exception as e:
+        print(f"[tiktok] could not load handles from Discord: {e}")
+
+
+async def save_handles_to_discord(guild):
+    """Write the current list to the fridge note (create it if needed)."""
+    global _handles_msg_id
+    try:
+        channel, msg = await _find_handles_message(guild)
+        if channel is None:
+            print("[tiktok] bot-commands channel not found; list kept in file only")
+            return
+        if msg is None:
+            msg = await channel.send(_handles_note_text())
+            _handles_msg_id = msg.id
+            try:
+                await msg.pin()
+            except Exception:
+                pass
+        else:
+            await msg.edit(content=_handles_note_text())
+    except Exception as e:
+        print(f"[tiktok] could not save handles to Discord: {e}")
 
 
 # -------------------------------------------------- tiktok live watching ----
@@ -260,14 +336,14 @@ async def tiktok_watch_loop():
         if result is None:
             continue
         if result and handle not in live_now:
-            live_now.add(handle)
-            member = guild.get_member(int(user_id))
-            who = member.mention if member else f"@{handle}"
+            who = f"@{handle}"  # plain username, never ping anyone
             try:
                 await channel.send(
                     f"🚀 {who} is **LIVE on TikTok** right now — go tap the screen and share!\n"
-                    f"https://www.tiktok.com/@{handle}/live"
+                    f"https://www.tiktok.com/@{handle}/live",
+                    allowed_mentions=discord.AllowedMentions.none(),
                 )
+                live_now.add(handle)
                 print(f"[tiktok] LIVE alert posted for {handle}")
             except Exception as e:
                 print(f"[tiktok] failed to post live alert for {handle}: {e}")
@@ -289,6 +365,22 @@ FLAGGED_WORDS = [
     "redskin", "squaw", "halfbreed", "mulatto", "darkie", "pickaninny",
     "tar baby", "jungle bunny", "porch monkey", "sand nigger",
     "gas the jews", "kill yourself", "kys", "neck yourself",
+    # Threats / harm toward others or self
+    "kill them", "kill him", "kill her", "kill it", "kill you",
+    "kill them all", "kill all of them", "i will kill", "i'll kill",
+    "im gonna kill", "i'm gonna kill", "going to kill you",
+    "gonna kill you", "murder you", "murder them", "shoot you",
+    "shoot them", "shoot him", "shoot her", "stab you", "stab them",
+    "beat you to death", "beat them to death", "hang them",
+    "hang him", "hang her", "lynch them", "lynch him", "lynch her",
+    "go die", "just die", "die already", "hope you die",
+    "hope they die", "wish you were dead", "wish they were dead",
+    "hang yourself", "slit your wrists", "cut yourself",
+    "drink bleach", "eat bleach", "jump off a bridge",
+    "off yourself", "unalive yourself", "end yourself",
+    "rape you", "rape her", "rape him", "rape them",
+    "i know where you live", "dox you", "doxx you",
+    "swat you", "swatting you",
 ]
 _LEET = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
                        "7": "t", "@": "a", "$": "s", "!": "i"})
@@ -418,6 +510,8 @@ async def on_message(message):
         handle = parts[1].lstrip("@").strip()
         handles[str(message.author.id)] = handle
         save_json(HANDLES_PATH, handles)
+        if message.guild:
+            await save_handles_to_discord(message.guild)
         await message.reply(
             f"✅ Got it — I'll watch **@{handle}** and post in the going-live channel when you start a TikTok Live."
         )
@@ -426,6 +520,8 @@ async def on_message(message):
     elif content.lower().startswith("!removetiktok"):
         if handles.pop(str(message.author.id), None):
             save_json(HANDLES_PATH, handles)
+            if message.guild:
+                await save_handles_to_discord(message.guild)
             await message.reply("✅ Removed — I won't watch your TikTok anymore.")
         else:
             await message.reply("You don't have a TikTok handle registered.")
