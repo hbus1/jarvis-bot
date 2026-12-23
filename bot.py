@@ -30,6 +30,7 @@ import asyncio
 import json
 import os
 import re
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -107,6 +108,9 @@ bot = discord.Client(intents=intents)
 state = load_json(STATE_PATH, {})          # {"menu_message_id": int}
 handles = load_json(HANDLES_PATH, {})      # {"discord_user_id": "tiktok_handle"}
 live_now = set()                           # handles currently known to be live
+last_alert_at = {}                         # handle -> epoch of last alert (anti-spam)
+offline_streak = {}                        # handle -> consecutive not-live checks
+ALERT_COOLDOWN_SECONDS = 1800              # min 30 min between alerts per handle
 
 
 def find_channel(guild, name_endswith):
@@ -335,7 +339,13 @@ async def tiktok_watch_loop():
         result = await check_handle_live(handle)
         if result is None:
             continue
-        if result and handle not in live_now:
+        if result:
+            offline_streak[handle] = 0
+            if handle in live_now:
+                continue
+            if time.time() - last_alert_at.get(handle, 0) < ALERT_COOLDOWN_SECONDS:
+                live_now.add(handle)  # already alerted recently; don't spam
+                continue
             who = f"@{handle}"  # plain username, never ping anyone
             try:
                 await channel.send(
@@ -344,12 +354,19 @@ async def tiktok_watch_loop():
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
                 live_now.add(handle)
+                last_alert_at[handle] = time.time()
                 print(f"[tiktok] LIVE alert posted for {handle}")
             except Exception as e:
                 print(f"[tiktok] failed to post live alert for {handle}: {e}")
-        elif not result and handle in live_now:
-            live_now.discard(handle)
-            print(f"[tiktok] {handle} is no longer live")
+        elif handle in live_now:
+            # TikTok checks flap; require 3 not-live checks in a row
+            # before treating the live as over, so one bad check
+            # doesn't trigger a repeat alert.
+            offline_streak[handle] = offline_streak.get(handle, 0) + 1
+            if offline_streak[handle] >= 3:
+                live_now.discard(handle)
+                offline_streak[handle] = 0
+                print(f"[tiktok] {handle} is no longer live")
 
 
 # ------------------------------------------------------------- mod-log ------
