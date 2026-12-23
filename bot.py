@@ -518,7 +518,32 @@ async def on_message(message):
         print(f"[tiktok] registered {message.author} -> @{handle}")
 
     elif content.lower().startswith("!removetiktok"):
-        if handles.pop(str(message.author.id), None):
+        parts = content.split()
+        if len(parts) == 2:
+            # !removetiktok @handle — staff can remove anyone by handle.
+            target = parts[1].lstrip("@").strip().lower()
+            member = message.author
+            is_staff = (
+                message.guild and (
+                    member.id == message.guild.owner_id
+                    or member.guild_permissions.administrator
+                    or discord.utils.get(member.roles, name="Lab Mods") is not None
+                )
+            )
+            removed = [uid for uid, h in handles.items() if h.lower() == target]
+            if removed and (is_staff or str(message.author.id) in removed):
+                for uid in removed:
+                    handles.pop(uid, None)
+                live_now.discard(target)
+                save_json(HANDLES_PATH, handles)
+                if message.guild:
+                    await save_handles_to_discord(message.guild)
+                await message.reply(f"✅ Removed **@{target}** — I won't watch that TikTok anymore.")
+            elif removed:
+                await message.reply("Only staff can remove someone else's TikTok. Use `!removetiktok` with nothing after it to remove your own.")
+            else:
+                await message.reply(f"**@{target}** isn't on the watch list.")
+        elif handles.pop(str(message.author.id), None):
             save_json(HANDLES_PATH, handles)
             if message.guild:
                 await save_handles_to_discord(message.guild)
