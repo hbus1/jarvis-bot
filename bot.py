@@ -13,6 +13,14 @@ Features:
        in #going-live-now with the live link.
      - Uses the unofficial TikTokLive library; if it is not installed or
        TikTok blocks a check, the rest of the bot keeps working.
+  3. Mod-log receipts
+     - Watches chat for flagged hate/slur words and copies the message into
+       the private #mod-log channel (who, where, when, full text), so there
+       is proof for a ban even if the message is deleted or edited away.
+     - Also logs flagged messages that get deleted or edited.
+  4. Rules post
+     - !rules (owner/mods only) posts the server rules as a bot embed in
+       #rules, replacing any previous rules post by this bot.
 
 Token comes from the DISCORD_TOKEN environment variable. Never put it in code.
 Server objects are found by NAME (channel/role names), so no IDs to hard-code.
@@ -21,6 +29,8 @@ Server objects are found by NAME (channel/role names), so no IDs to hard-code.
 import asyncio
 import json
 import os
+import re
+from datetime import datetime, timezone
 from pathlib import Path
 
 import discord
@@ -48,6 +58,8 @@ CONFIG = load_json(CONFIG_PATH, {})
 GUILD_NAME = CONFIG.get("guild_name", "TikTok Live & Streamer Growth Lab")
 MENU_CHANNEL_ENDSWITH = CONFIG.get("menu_channel_endswith", "grab-your-roles")
 LIVE_CHANNEL_ENDSWITH = CONFIG.get("live_channel_endswith", "going-live-now")
+MODLOG_CHANNEL_ENDSWITH = CONFIG.get("modlog_channel_endswith", "mod-log")
+RULES_CHANNEL_ENDSWITH = CONFIG.get("rules_channel_endswith", "rules")
 TIKTOK_POLL_SECONDS = int(CONFIG.get("tiktok_poll_seconds", 180))
 
 # ---------------------------------------------------------- reaction roles --
@@ -264,13 +276,139 @@ async def tiktok_watch_loop():
             print(f"[tiktok] {handle} is no longer live")
 
 
+# ------------------------------------------------------------- mod-log ------
+
+# Flagged hate/slur words. Matched on word boundaries after light leetspeak
+# normalization, so "n1gger"-style spellings are caught too. This list is for
+# moderation receipts only; add/remove words here as needed.
+FLAGGED_WORDS = [
+    "nigger", "nigga", "faggot", "fag", "retard", "retarded", "tranny",
+    "kike", "spic", "wetback", "chink", "gook", "coon", "beaner",
+    "raghead", "towelhead", "dyke", "homo", "queerbash", "shemale",
+    "cripple", "mongoloid", "jap", "paki", "wop", "dago", "kraut",
+    "redskin", "squaw", "halfbreed", "mulatto", "darkie", "pickaninny",
+    "tar baby", "jungle bunny", "porch monkey", "sand nigger",
+    "gas the jews", "kill yourself", "kys", "neck yourself",
+]
+_LEET = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
+                       "7": "t", "@": "a", "$": "s", "!": "i"})
+_FLAGGED_RE = re.compile(
+    r"\b(" + "|".join(re.escape(w) for w in FLAGGED_WORDS) + r")\b",
+    re.IGNORECASE,
+)
+
+
+def find_flagged(text):
+    """Return the flagged word found in text, or None."""
+    if not text:
+        return None
+    m = _FLAGGED_RE.search(text.translate(_LEET))
+    return m.group(1).lower() if m else None
+
+
+async def modlog(guild, title, message, extra=""):
+    """Copy a flagged message into #mod-log as a receipt."""
+    if guild is None:
+        return
+    channel = find_channel(guild, MODLOG_CHANNEL_ENDSWITH)
+    if channel is None:
+        print("[modlog] no channel ending 'mod-log' found; receipt skipped")
+        return
+    embed = discord.Embed(
+        title=title,
+        description=(message.content or "*(no text)*")[:4000],
+        color=0xE74C3C,
+        timestamp=datetime.now(timezone.utc),
+    )
+    embed.add_field(name="Who", value=f"{message.author.mention} ({message.author} · {message.author.id})", inline=False)
+    embed.add_field(name="Where", value=f"{message.channel.mention} · [jump to message]({message.jump_url})", inline=False)
+    if extra:
+        embed.add_field(name="Note", value=extra, inline=False)
+    try:
+        await channel.send(embed=embed)
+        print(f"[modlog] receipt saved for {message.author} in #{message.channel.name}")
+    except Exception as e:
+        print(f"[modlog] FAILED to save receipt: {e}")
+
+
+@bot.event
+async def on_message_delete(message):
+    if message.author.bot or message.guild is None:
+        return
+    word = find_flagged(message.content)
+    if word:
+        await modlog(message.guild, "🗑️ Flagged message deleted", message,
+                     extra=f"Flagged word: `{word}`. The original was deleted; this copy is the receipt.")
+
+
+@bot.event
+async def on_message_edit(before, after):
+    if before.author.bot or before.guild is None or before.content == after.content:
+        return
+    word = find_flagged(before.content)
+    if word and not find_flagged(after.content):
+        await modlog(before.guild, "✏️ Flagged message edited away", before,
+                     extra=f"Flagged word: `{word}`. Edited to: {(after.content or '*(empty)*')[:500]}")
+
+
+RULES_TEXT = """1. Be respectful to everyone.
+2. Respect everyone no matter their race, sexual preference, religion, or political stance.
+3. Keep chats on topic / USE THE RIGHT CHANNELS.
+4. Listen to the mods.
+5. No NSFW, no gore, no scams, no phishing."""
+
+
+async def post_rules(guild):
+    """Post (or replace) the rules embed in #rules."""
+    channel = find_channel(guild, RULES_CHANNEL_ENDSWITH)
+    if channel is None:
+        return None
+    async for msg in channel.history(limit=50):
+        if msg.author == bot.user and msg.embeds and "Server Rules" in (msg.embeds[0].title or ""):
+            try:
+                await msg.delete()
+            except Exception:
+                pass
+    embed = discord.Embed(title="📜 Server Rules", description=RULES_TEXT, color=0x00E5FF)
+    embed.set_footer(text="Breaking the rules can get you muted or banned. Staff decision is final.")
+    return await channel.send(embed=embed)
+
+
 # ---------------------------------------------------------------- commands --
 
 @bot.event
 async def on_message(message):
     if message.author.bot:
         return
+
+    # Mod-log receipt for flagged words (skip the mod-log channel itself).
+    if message.guild and not message.channel.name.endswith(MODLOG_CHANNEL_ENDSWITH):
+        word = find_flagged(message.content)
+        if word:
+            await modlog(message.guild, "🚩 Flagged message", message,
+                         extra=f"Flagged word: `{word}`")
+
     content = message.content.strip()
+
+    if content.lower() == "!rules":
+        member = message.author
+        is_staff = (
+            message.guild and (
+                member.id == message.guild.owner_id
+                or member.guild_permissions.administrator
+                or discord.utils.get(member.roles, name="Lab Mods") is not None
+            )
+        )
+        if not is_staff:
+            return
+        posted = await post_rules(message.guild)
+        try:
+            await message.delete()
+        except Exception:
+            pass
+        if posted:
+            print(f"[rules] rules embed posted in #{posted.channel.name}")
+        return
 
     if content.lower().startswith("!addtiktok"):
         parts = content.split()
