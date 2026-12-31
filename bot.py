@@ -486,11 +486,21 @@ async def on_message_edit(before, after):
                      extra=f"Flagged word: `{word}`. Edited to: {(after.content or '*(empty)*')[:500]}")
 
 
+# TikTok Lab rules (unchanged).
 RULES_TEXT = """1. Be respectful to everyone.
 2. Respect everyone no matter their race, sexual preference, religion, or political stance.
 3. Keep chats on topic / USE THE RIGHT CHANNELS.
 4. Listen to the mods.
 5. No NSFW, no gore, no scams, no phishing."""
+
+# Detail's Run rules (this server only).
+DETAIL_RULES_TEXT = """1. Be respectful to everyone.
+2. Respect everyone no matter their race, sexual preference, religion or political stance.
+3. Keep chats on topic/use the right channels.
+4. Listen to the mods.
+5. No NSFW, no gore, no scams, no phishing.
+6. Be respectful when in call with someone streaming.
+7. No spam or self-promotion (server invites, advertisements, etc) without permission from a staff member."""
 
 
 async def post_rules(guild):
@@ -504,7 +514,8 @@ async def post_rules(guild):
                 await msg.delete()
             except Exception:
                 pass
-    embed = discord.Embed(title="📜 Server Rules", description=RULES_TEXT, color=0x00E5FF)
+    rules_text = DETAIL_RULES_TEXT if guild.name == "Detail's Run" else RULES_TEXT
+    embed = discord.Embed(title="📜 Server Rules", description=rules_text, color=0x00E5FF)
     embed.set_footer(text="Breaking the rules can get you muted or banned. Staff decision is final.")
     return await channel.send(embed=embed)
 
@@ -533,7 +544,7 @@ async def on_message(message):
             message.guild and (
                 member.id == message.guild.owner_id
                 or member.guild_permissions.administrator
-                or discord.utils.get(member.roles, name="Lab Mods") is not None
+                or (discord.utils.get(member.roles, name="Lab Mods") is not None or discord.utils.get(member.roles, name="Mod") is not None)
             )
         )
         if not is_staff:
@@ -572,7 +583,7 @@ async def on_message(message):
                 message.guild and (
                     member.id == message.guild.owner_id
                     or member.guild_permissions.administrator
-                    or discord.utils.get(member.roles, name="Lab Mods") is not None
+                    or (discord.utils.get(member.roles, name="Lab Mods") is not None or discord.utils.get(member.roles, name="Mod") is not None)
                 )
             )
             removed = [uid for uid, h in handles.items() if h.lower() == target]
