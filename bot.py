@@ -158,6 +158,30 @@ async def ensure_menu(guild):
             print(f"[menu] could not add reaction {emoji}: {e}")
 
 
+
+# --- Discord 429 backoff (2026-12-31) ---
+# Render free shares an egress IP; Discord global-rate-limits it, so all
+# three bots get 429s untouched. On any 429, go quiet 30 min: no replies,
+# no alerts, no poking Discord, instead of feeding the block.
+DISCORD_COOLDOWN_UNTIL = 0.0
+
+def _in_cooldown():
+    return time.time() < DISCORD_COOLDOWN_UNTIL
+
+def _note_429(where):
+    global DISCORD_COOLDOWN_UNTIL
+    DISCORD_COOLDOWN_UNTIL = time.time() + 1800
+    print(f"[bot] Discord 429 in {where}; quiet for 30 minutes", flush=True)
+
+@bot.event
+async def on_error(event, *args, **kwargs):
+    import sys
+    exc = sys.exc_info()[1]
+    if isinstance(exc, discord.HTTPException) and exc.status == 429:
+        _note_429(event)
+        return
+    raise exc
+
 @bot.event
 async def on_ready():
     print(f"[bot] logged in as {bot.user} ({bot.user.id})")
@@ -329,6 +353,8 @@ async def check_handle_live(handle):
 
 @tasks.loop(seconds=TIKTOK_POLL_SECONDS)
 async def tiktok_watch_loop():
+    if _in_cooldown():
+        return
     guild = discord.utils.get(bot.guilds, name=GUILD_NAME)
     if guild is None or not handles:
         return
@@ -489,6 +515,8 @@ async def post_rules(guild):
 async def on_message(message):
     if message.author.bot:
         return
+    if _in_cooldown():
+        return
 
     # Mod-log receipt for flagged words (skip the mod-log channel itself).
     if message.guild and not message.channel.name.endswith(MODLOG_CHANNEL_ENDSWITH):
@@ -580,6 +608,17 @@ async def on_message(message):
         await message.reply("**Watched TikTok handles:**\n" + "\n".join(lines))
 
 
+
+async def _loop_429_handler(exc):
+    if isinstance(exc, discord.HTTPException) and exc.status == 429:
+        _note_429('watch loop')
+        return
+    raise exc
+
+@tiktok_watch_loop.error
+async def _tiktok_watch_loop_error(exc):
+    await _loop_429_handler(exc)
+
 # ------------------------------------------------------------- keep-alive ---
 # Free web hosts (Render) require the service to listen on $PORT and will
 # sleep it when idle; an external pinger (e.g. UptimeRobot) hitting this
@@ -615,7 +654,15 @@ def main():
         raise SystemExit("DISCORD_TOKEN environment variable is not set.")
     if os.environ.get("PORT"):
         _start_keep_alive()
-    bot.run(token)
+    try:
+        bot.run(token)
+    except discord.HTTPException as e:
+        if e.status != 429:
+            raise
+        print("[bot] Discord 429 at login; waiting 30 minutes before exit "
+              "so we stop poking it", flush=True)
+        time.sleep(1800)
+        raise SystemExit("Discord 429 cooldown done; restarting for one retry")
 
 
 if __name__ == "__main__":
